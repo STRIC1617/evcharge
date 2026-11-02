@@ -5,21 +5,30 @@ from config.shop_schema import ensure_shop_tables
 
 logger = logging.getLogger(__name__)
 
-DATABASE_URL = os.getenv(
-    "DATABASE_URL",
-    "postgresql://postgres:root123@localhost:5432/evcharge",
-)
+DATABASE_URL = os.getenv("DATABASE_URL") or os.getenv("POSTGRES_URL")
 
 # Global connection pool
 pool: asyncpg.pool.Pool | None = None
+
+
+def get_database_url() -> str:
+    """Return the configured Postgres DSN, failing clearly when it is missing."""
+    dsn = DATABASE_URL or os.getenv("DATABASE_URL") or os.getenv("POSTGRES_URL")
+    if not dsn:
+        raise RuntimeError(
+            "DATABASE_URL is not set. Add a PostgreSQL connection string in your environment or Render service settings. "
+            "Example: postgresql://user:password@host:5432/evcharge"
+        )
+    return dsn
 
 
 async def get_pool() -> asyncpg.pool.Pool:
     """Return the global asyncpg pool (creates it on first call)."""
     global pool
     if pool is None:
+        dsn = get_database_url()
         pool = await asyncpg.create_pool(
-            dsn=DATABASE_URL,
+            dsn=dsn,
             min_size=int(os.getenv("PG_POOL_MIN", "1")),
             max_size=int(os.getenv("PG_POOL_MAX", "10")),
             command_timeout=int(os.getenv("PG_COMMAND_TIMEOUT", "60")),

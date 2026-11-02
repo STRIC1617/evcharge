@@ -24,6 +24,7 @@ async def lifespan(app: FastAPI):
         await init_database()
     except Exception as exc:
         logger.exception("Database initialization failed during startup: %s", exc)
+        raise
     yield
     try:
         await close_pool()
