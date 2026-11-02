@@ -1,6 +1,7 @@
 import os
 import asyncpg
 import logging
+from config.shop_schema import ensure_shop_tables
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +32,12 @@ async def drop_all_tables(conn):
     try:
         await conn.execute(
             """
+            DROP TABLE IF EXISTS evhive_cart_items CASCADE;
+            DROP TABLE IF EXISTS evhive_orders CASCADE;
+            DROP TABLE IF EXISTS evhive_addresses CASCADE;
+            DROP TABLE IF EXISTS evhive_products CASCADE;
+            DROP TABLE IF EXISTS evhive_categories CASCADE;
+            DROP TABLE IF EXISTS evhive_coupons CASCADE;
             DROP TABLE IF EXISTS home_banners CASCADE;
             DROP TABLE IF EXISTS tariffs CASCADE;
             DROP TABLE IF EXISTS fleet_invoices CASCADE;
@@ -236,6 +243,7 @@ async def init_database() -> None:
         if users_table_exists and not reset_on_startup:
             # Still add any new tables introduced after the initial deployment.
             await ensure_wallet_tables(conn)
+            await ensure_shop_tables(conn)
             logger.info("Database schema already exists; skipping destructive initialization")
             return
 
@@ -605,6 +613,7 @@ async def init_database() -> None:
         )
 
         await ensure_wallet_tables(conn)
+        await ensure_shop_tables(conn)
 
         # Create indexes for performance
         await conn.execute(

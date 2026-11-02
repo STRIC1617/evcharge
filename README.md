@@ -67,6 +67,9 @@ Create a file named .env in the project root with the following values:
 
 ```env
 DATABASE_URL=postgresql://postgres:root123@localhost:5432/evcharge
+MONGODB_URI=mongodb://127.0.0.1:27017
+MONGODB_DATABASE=evhive
+APP_ENV=development
 JWT_SECRET=change-this-to-a-long-random-string
 JWT_ALGORITHM=HS256
 ACCESS_TOKEN_MINUTES=60
@@ -84,6 +87,7 @@ PHONEPE_APP_REDIRECT_URL=
 
 Important notes:
 
+- The shop uses MongoDB for flexible product/category metadata and PostgreSQL for prices, stock, and purchases. See [SHOP_CATALOG.md](SHOP_CATALOG.md) for migration, demo data, and checkout instructions before deploying this version.
 - JWT_SECRET is required and must be a long, random, stable string.
 - If you change the database credentials, update DATABASE_URL accordingly.
 - MAPPLS_API_KEY is optional and only needed if you use the map integration endpoint.

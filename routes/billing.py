@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field
 from datetime import datetime
+from decimal import Decimal
 import secrets
 
 from config.database import get_pool, ensure_wallet
@@ -37,10 +38,13 @@ def _phonepe_configured() -> bool:
 
 
 def _allow_direct_credit_fallback() -> bool:
-    """True when PhonePe isn't configured and we're not in production (local/dev testing)."""
+    """Allow direct credits only when explicitly enabled for local development."""
     if _phonepe_configured():
         return False
-    return os.getenv("PHONEPE_ENV", "sandbox").lower() != "production"
+    return (
+        os.getenv("PHONEPE_ENV", "sandbox").lower() != "production"
+        and os.getenv("ALLOW_DEV_PAYMENT_CREDIT", "false").lower() == "true"
+    )
 
 
 @router.get("/invoices")
@@ -137,11 +141,12 @@ async def pay_invoice(invoice_id: int, request: PaymentRequest, current_user: di
         amount = float(invoice["total_amount"])
 
         async with conn.transaction():
-            wallet = await _get_or_create_wallet(conn, current_user["id"])
+            await _get_or_create_wallet(conn, current_user["id"])
+            wallet = dict(await conn.fetchrow("SELECT * FROM wallets WHERE user_id = $1 FOR UPDATE", current_user["id"]))
             if float(wallet["balance"]) < amount:
                 raise HTTPException(status_code=400, detail="Insufficient wallet balance")
 
-            new_balance = float(wallet["balance"]) - amount
+            new_balance = wallet["balance"] - Decimal(str(amount))
             transaction_id = f"TXN_{int(datetime.utcnow().timestamp())}_{secrets.token_hex(4)}"
 
             await conn.execute(
@@ -403,8 +408,12 @@ async def _finalize_wallet_topup(conn, order: dict) -> Optional[dict]:
     if order["status"] == "completed":
         return None
     async with conn.transaction():
-        wallet = await _get_or_create_wallet(conn, order["user_id"])
-        new_balance = float(wallet["balance"]) + float(order["amount"])
+        current_order = await conn.fetchrow("SELECT * FROM payment_orders WHERE id = $1 FOR UPDATE", order["id"])
+        if current_order["status"] == "completed":
+            return None
+        await _get_or_create_wallet(conn, order["user_id"])
+        wallet = dict(await conn.fetchrow("SELECT * FROM wallets WHERE user_id = $1 FOR UPDATE", order["user_id"]))
+        new_balance = wallet["balance"] + Decimal(str(current_order["amount"]))
 
         await conn.execute(
             "UPDATE wallets SET balance = $1, updated_at = NOW() WHERE id = $2",
@@ -420,7 +429,7 @@ async def _finalize_wallet_topup(conn, order: dict) -> Optional[dict]:
             """,
             wallet["id"],
             order["user_id"],
-            order["amount"],
+            current_order["amount"],
             new_balance,
             order["id"],
             order["gateway_order_id"],
@@ -484,13 +493,19 @@ async def phonepe_webhook(request: Request):
         if order_row:
             order = dict(order_row)
             if code == "PAYMENT_SUCCESS":
+                data = payload.get("data", {})
+                if data.get("amount") != int(order["amount"] * 100):
+                    raise HTTPException(status_code=400, detail="Payment amount mismatch")
                 if order["purpose"] == "invoice_payment":
                     await _finalize_invoice_payment(conn, order)
                 elif order["purpose"] == "wallet_topup":
                     await _finalize_wallet_topup(conn, order)
+                elif order["purpose"] == "shop_order":
+                    from routes.shop import finalize_shop_payment
+                    await finalize_shop_payment(conn, order)
             elif code in ("PAYMENT_ERROR", "PAYMENT_DECLINED"):
                 await conn.execute(
-                    "UPDATE payment_orders SET status = 'failed', updated_at = NOW() WHERE id = $1",
+                    "UPDATE payment_orders SET status = 'failed', updated_at = NOW() WHERE id = $1 AND status <> 'completed'",
                     order["id"],
                 )
 
@@ -517,10 +532,16 @@ async def phonepe_redirect_callback(merchantTransactionId: str = ""):
             status_data = await check_phonepe_status(merchantTransactionId)
             code = status_data.get("code", "")
             if code == "PAYMENT_SUCCESS":
+                data = status_data.get("data", {})
+                if data.get("merchantTransactionId") != merchantTransactionId or data.get("amount") != int(order["amount"] * 100):
+                    raise HTTPException(status_code=502, detail="Payment details mismatch")
                 if order["purpose"] == "invoice_payment":
                     await _finalize_invoice_payment(conn, order)
                 elif order["purpose"] == "wallet_topup":
                     await _finalize_wallet_topup(conn, order)
+                elif order["purpose"] == "shop_order":
+                    from routes.shop import finalize_shop_payment
+                    await finalize_shop_payment(conn, order)
                 order["status"] = "completed"
             elif code in ("PAYMENT_ERROR", "PAYMENT_DECLINED"):
                 await conn.execute(

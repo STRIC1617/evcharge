@@ -12,7 +12,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 
 from config.database import init_database, close_pool
-from routes import auth, users, stations, bookings, sessions, billing, content, admin, fleets
+from config.catalog import close_catalog
+from routes import auth, users, stations, bookings, sessions, billing, content, admin, fleets, shop
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -28,6 +29,7 @@ async def lifespan(app: FastAPI):
         await close_pool()
     except Exception as exc:
         logger.exception("Database shutdown failed: %s", exc)
+    await close_catalog()
 
 app = FastAPI(title="Charge Connect API", lifespan=lifespan, redirect_slashes=False)
 
@@ -56,6 +58,7 @@ app.include_router(sessions.router)
 app.include_router(billing.router)
 app.include_router(content.router)
 app.include_router(admin.router)
+app.include_router(shop.router)
 
 @app.get("/")
 def root():
