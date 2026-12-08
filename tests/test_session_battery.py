@@ -38,6 +38,17 @@ class SessionBatteryTests(unittest.TestCase):
             self.assertIn("localhost", database.get_database_url())
             self.assertTrue(_allow_direct_credit_fallback())
 
+    def test_dev_ignores_placeholder_phonepe_credentials(self):
+        with patch.dict(os.environ, {
+            "APP_ENV": "development",
+            "ENVIRONMENT": "",
+            "PHONEPE_MERCHANT_ID": "TEST_MERCHANT",
+            "PHONEPE_SALT_KEY": "demo-salt-key",
+            "PHONEPE_ENV": "sandbox",
+            "ALLOW_DEV_PAYMENT_CREDIT": "",
+        }, clear=True):
+            self.assertTrue(_allow_direct_credit_fallback())
+
 
 if __name__ == "__main__":
     unittest.main()

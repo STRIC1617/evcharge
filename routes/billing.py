@@ -33,12 +33,45 @@ async def _get_or_create_wallet(conn, user_id: int) -> dict:
     return await ensure_wallet(conn, user_id)
 
 
+def _looks_like_placeholder(value: str) -> bool:
+    if not value:
+        return True
+    lowered = value.strip().lower()
+    placeholder_tokens = (
+        "test",
+        "demo",
+        "example",
+        "placeholder",
+        "changeme",
+        "replace",
+        "sandbox",
+        "local",
+        "dev",
+        "dummy",
+        "your_",
+        "your-",
+        "<",
+        ">",
+    )
+    return any(token in lowered for token in placeholder_tokens)
+
+
 def _phonepe_configured() -> bool:
-    return bool(os.getenv("PHONEPE_MERCHANT_ID") and os.getenv("PHONEPE_SALT_KEY"))
+    merchant_id = (os.getenv("PHONEPE_MERCHANT_ID") or "").strip()
+    salt_key = (os.getenv("PHONEPE_SALT_KEY") or "").strip()
+    if not merchant_id or not salt_key:
+        return False
+
+    app_env = (os.getenv("APP_ENV") or os.getenv("ENVIRONMENT") or "development").lower()
+    if app_env in {"development", "dev", "local", "test", "sandbox"}:
+        if _looks_like_placeholder(merchant_id) or _looks_like_placeholder(salt_key):
+            return False
+
+    return True
 
 
 def _allow_direct_credit_fallback() -> bool:
-    """Allow direct wallet credits in local/dev by default when PhonePe is not configured."""
+    """Allow direct wallet credits in local/dev by default when PhonePe is not configured or is only using demo values."""
     if _phonepe_configured():
         return False
 
