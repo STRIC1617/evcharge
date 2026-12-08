@@ -57,21 +57,24 @@ def _looks_like_placeholder(value: str) -> bool:
 
 
 def _phonepe_configured() -> bool:
+    """For now, PhonePe is intentionally bypassed outside production. This keeps local/dev stable."""
+    app_env = (os.getenv("APP_ENV") or os.getenv("ENVIRONMENT") or "development").lower()
+    if app_env in {"development", "dev", "local", "test", "sandbox"}:
+        return False
+
     merchant_id = (os.getenv("PHONEPE_MERCHANT_ID") or "").strip()
     salt_key = (os.getenv("PHONEPE_SALT_KEY") or "").strip()
     if not merchant_id or not salt_key:
         return False
 
-    app_env = (os.getenv("APP_ENV") or os.getenv("ENVIRONMENT") or "development").lower()
-    if app_env in {"development", "dev", "local", "test", "sandbox"}:
-        if _looks_like_placeholder(merchant_id) or _looks_like_placeholder(salt_key):
-            return False
+    if _looks_like_placeholder(merchant_id) or _looks_like_placeholder(salt_key):
+        return False
 
     return True
 
 
 def _allow_direct_credit_fallback() -> bool:
-    """Allow direct wallet credits in local/dev by default when PhonePe is not configured or is only using demo values."""
+    """Always use the direct wallet/dev path unless production explicitly configures PhonePe."""
     if _phonepe_configured():
         return False
 
