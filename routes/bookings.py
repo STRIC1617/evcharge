@@ -264,6 +264,23 @@ async def cancel_booking(booking_id: int, current_user: dict = Depends(get_curre
         return {"message": "Booking cancelled successfully"}
 
 
+def _normalize_battery_charge_percent(value: Optional[float]) -> float:
+    """Clamp battery percentage to the valid 0-100 range."""
+    if value is None:
+        return 0.0
+
+    try:
+        charge = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+
+    if charge < 0:
+        return 0.0
+    if charge > 100:
+        return 100.0
+    return charge
+
+
 class StartSessionRequest(BaseModel):
     """Request to start a charging session by scanning QR/barcode."""
     qr_code: Optional[str] = None
@@ -271,6 +288,7 @@ class StartSessionRequest(BaseModel):
     gun_id: Optional[int] = None
     vehicle_id: Optional[int] = None
     duration_minutes: int = 120  # Default 2 hours
+    battery_charge_percent: Optional[float] = None
 
 
 @router.post("/session/start")
@@ -340,6 +358,8 @@ async def start_session(request: StartSessionRequest, current_user: dict = Depen
 
         start_time = datetime.now(timezone.utc).replace(tzinfo=None)
         end_time = start_time + timedelta(minutes=request.duration_minutes)
+
+        battery_charge_percent = _normalize_battery_charge_percent(request.battery_charge_percent)
 
         # Reuse an existing in-window booking for this user if present.
         booking_row = await conn.fetchrow(
@@ -421,6 +441,8 @@ async def start_session(request: StartSessionRequest, current_user: dict = Depen
                 "session_id": conflict_session["id"],
                 "booking_id": booking_row["id"] if booking_row else conflict_session["booking_id"],
                 "status": "charging_started",
+                "battery_charge_percent": battery_charge_percent,
+                "battery_percentage": battery_charge_percent,
                 "gun": {
                     "id": gun_row["id"],
                     "gun_number": gun_row["gun_number"],
@@ -444,7 +466,11 @@ async def start_session(request: StartSessionRequest, current_user: dict = Depen
                 "start_time": conflict_session["start_time"].isoformat() if conflict_session["start_time"] else start_time.isoformat(),
                 "end_time": end_time.isoformat(),
                 "duration_minutes": request.duration_minutes,
-                "pricing": pricing_snapshot,
+                "pricing": {
+                    **pricing_snapshot,
+                    "start_battery_charge_percent": battery_charge_percent,
+                    "battery_charge_percent": battery_charge_percent,
+                },
                 "message": "Charging session already active for this connector",
             }
 
@@ -511,6 +537,8 @@ async def start_session(request: StartSessionRequest, current_user: dict = Depen
             "session_id": session_row["id"],
             "booking_id": booking_row["id"],
             "status": "charging_started",
+            "battery_charge_percent": battery_charge_percent,
+            "battery_percentage": battery_charge_percent,
             "gun": {
                 "id": gun_row["id"],
                 "gun_number": gun_row["gun_number"],
@@ -534,6 +562,10 @@ async def start_session(request: StartSessionRequest, current_user: dict = Depen
             "start_time": start_time.isoformat(),
             "end_time": end_time.isoformat(),
             "duration_minutes": request.duration_minutes,
-            "pricing": pricing_snapshot,
+            "pricing": {
+                **pricing_snapshot,
+                "start_battery_charge_percent": battery_charge_percent,
+                "battery_charge_percent": battery_charge_percent,
+            },
             "message": "✓ Charging session started successfully",
         }

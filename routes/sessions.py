@@ -16,16 +16,35 @@ BOOKING_GRACE_MIN = int(os.getenv("BOOKING_GRACE_MIN", "15"))
 MAX_CLIENT_ENERGY_KWH = float(os.getenv("MAX_CLIENT_ENERGY_KWH", "200.0"))
 
 
+def _normalize_battery_charge_percent(value: Optional[float]) -> float:
+    """Clamp battery percentage to the valid 0-100 range."""
+    if value is None:
+        return 0.0
+
+    try:
+        charge = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+
+    if charge < 0:
+        return 0.0
+    if charge > 100:
+        return 100.0
+    return charge
+
+
 class StartSessionRequest(BaseModel):
     booking_id: Optional[int] = None
     vehicle_id: Optional[int] = None
     station_id: Optional[int] = None  # ignored; resolved from connector
     connector_id: int
     charging_gun_id: Optional[int] = None
+    battery_charge_percent: Optional[float] = None
 
 
 class StopSessionRequest(BaseModel):
     energy_kwh: float
+    battery_charge_percent: Optional[float] = None
 
 
 async def _lock_connector(conn, connector_id: int):
@@ -159,7 +178,16 @@ async def start_session(
             )
 
             if existing:
-                return dict(existing)
+                response = dict(existing)
+                tariff_snapshot = existing.get("tariff_snapshot") or {}
+                if isinstance(tariff_snapshot, str):
+                    tariff_snapshot = json.loads(tariff_snapshot)
+                battery_charge_percent = _normalize_battery_charge_percent(
+                    tariff_snapshot.get("battery_charge_percent")
+                )
+                response["battery_charge_percent"] = battery_charge_percent
+                response["battery_percentage"] = battery_charge_percent
+                return response
 
         # If booking_id provided, validate it belongs to user and is usable
         booking = None
@@ -272,11 +300,15 @@ async def start_session(
         # Derive station_id from connector to avoid mismatches
         station_id = locked_connector["station_id"]
 
+        battery_charge_percent = _normalize_battery_charge_percent(request.battery_charge_percent)
+
         tariff_snapshot = {
             "price_per_kwh": float(locked_connector["price_per_kwh"] or 0),
             "price_per_minute": float(locked_connector["price_per_minute"] or 0),
             "max_power_kw": float(locked_connector["max_power_kw"] or 0),
             "captured_at": datetime.utcnow().isoformat(),
+            "start_battery_charge_percent": battery_charge_percent,
+            "battery_charge_percent": battery_charge_percent,
         }
 
         if idempotency_key:
@@ -320,7 +352,11 @@ async def start_session(
                 request.booking_id,
             )
 
-        return dict(row)
+        response = dict(row)
+        response["battery_charge_percent"] = battery_charge_percent
+        response["battery_percentage"] = battery_charge_percent
+        response["tariff_snapshot"] = tariff_snapshot
+        return response
 
 
 @router.post("/{session_id}/stop")
@@ -369,6 +405,8 @@ async def stop_session(
         tax_amount = float(amount * TAX_RATE)
         total_amount = float(amount + tax_amount)
 
+        battery_charge_percent = _normalize_battery_charge_percent(request.battery_charge_percent)
+
         result_row = await conn.fetchrow(
             """
             UPDATE sessions
@@ -377,12 +415,17 @@ async def stop_session(
                 energy_kwh = $1,
                 cost = $2,
                 status = 'completed',
+                tariff_snapshot = COALESCE(tariff_snapshot, '{}'::jsonb) || $3,
                 updated_at = NOW()
-            WHERE id = $3
+            WHERE id = $4
             RETURNING *
             """,
             request.energy_kwh,
             amount,
+            json.dumps({
+                "end_battery_charge_percent": battery_charge_percent,
+                "battery_charge_percent": battery_charge_percent,
+            }),
             session_id,
         )
 
@@ -441,8 +484,18 @@ async def stop_session(
             total_amount,
         )
 
+        session_response = dict(result_row)
+        tariff_snapshot = session_response.get("tariff_snapshot") or {}
+        if isinstance(tariff_snapshot, str):
+            tariff_snapshot = json.loads(tariff_snapshot)
+        tariff_snapshot["end_battery_charge_percent"] = battery_charge_percent
+        tariff_snapshot["battery_charge_percent"] = battery_charge_percent
+        session_response["battery_charge_percent"] = battery_charge_percent
+        session_response["battery_percentage"] = battery_charge_percent
+        session_response["tariff_snapshot"] = tariff_snapshot
+
         return {
-            "session": dict(result_row),
+            "session": session_response,
             "invoice": dict(invoice_row),
         }
 

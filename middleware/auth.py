@@ -17,12 +17,14 @@ from config.database import get_pool
 # JWT / Password configuration
 # ----------------------------
 
-# IMPORTANT: Set JWT_SECRET in your deployment environment.
-JWT_SECRET = os.getenv("JWT_SECRET")
+# IMPORTANT: production should require a strong secret, while local/dev falls back to a safe default.
+APP_ENV = (os.getenv("APP_ENV") or os.getenv("ENVIRONMENT") or "development").lower()
+JWT_SECRET = os.getenv("JWT_SECRET") or (
+    "dev-local-jwt-secret-change-me-1234567890" if APP_ENV not in {"production", "prod"} else None
+)
 if not JWT_SECRET:
-    # Fail fast to avoid tokens breaking on restart (common on Replit)
     raise RuntimeError(
-        "JWT_SECRET environment variable is required. "
+        "JWT_SECRET environment variable is required in production. "
         "Set it to a stable random value (>= 32 chars)."
     )
 

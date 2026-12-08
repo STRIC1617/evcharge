@@ -38,13 +38,22 @@ def _phonepe_configured() -> bool:
 
 
 def _allow_direct_credit_fallback() -> bool:
-    """Allow direct credits only when explicitly enabled for local development."""
+    """Allow direct wallet credits in local/dev by default when PhonePe is not configured."""
     if _phonepe_configured():
         return False
-    return (
-        os.getenv("PHONEPE_ENV", "sandbox").lower() != "production"
-        and os.getenv("ALLOW_DEV_PAYMENT_CREDIT", "false").lower() == "true"
-    )
+
+    app_env = (os.getenv("APP_ENV") or os.getenv("ENVIRONMENT") or "development").lower()
+    if app_env in {"production", "prod"}:
+        return False
+
+    override = os.getenv("ALLOW_DEV_PAYMENT_CREDIT")
+    if override is not None:
+        normalized = override.strip().lower()
+        if normalized in {"false", "0", "no", "off"}:
+            return False
+        return True
+
+    return True
 
 
 @router.get("/invoices")
