@@ -251,6 +251,16 @@ class ShopAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.client.patch(f"/api/orders/{order['id']}/cancel")).status_code, 404)
         self.assertEqual((await self.verify(transaction_id, 16900)).status_code, 404)
 
+    async def test_wallet_paid_invoice_reports_paid_status(self):
+        invoice_id = await self.conn.fetchval(
+            "INSERT INTO invoices (user_id, amount, total_amount, status) VALUES ($1, 100, 100, 'pending') RETURNING id",
+            self.user_id,
+        )
+        response = await self.client.post(f"/api/billing/pay/{invoice_id}", json={"payment_method": "wallet"})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual((await self.client.get(f"/api/billing/invoices/{invoice_id}/status")).json()["status"], "paid")
+        self.assertEqual((await self.client.get(f"/api/billing/invoices/{invoice_id}")).json()["status"], "paid")
+
     async def test_topup_is_verified_once_and_no_unconfigured_credit(self):
         with patch.dict(os.environ, {"PHONEPE_MERCHANT_ID": "", "PHONEPE_SALT_KEY": "", "ALLOW_DEV_PAYMENT_CREDIT": "false"}):
             self.assertFalse(billing._allow_direct_credit_fallback())

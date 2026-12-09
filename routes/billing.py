@@ -223,6 +223,17 @@ async def pay_invoice(invoice_id: int, request: PaymentRequest, current_user: di
                 transaction_id,
             )
             await conn.execute(
+                """
+                INSERT INTO payment_orders (user_id, invoice_id, purpose, amount, currency, gateway, gateway_order_id, status)
+                VALUES ($1, $2, 'invoice_payment', $3, 'INR', 'wallet', $4, 'completed')
+                ON CONFLICT (gateway_order_id) DO NOTHING
+                """,
+                current_user["id"],
+                invoice_id,
+                amount,
+                transaction_id,
+            )
+            await conn.execute(
                 "UPDATE invoices SET status = 'paid', paid_at = NOW(), updated_at = NOW() WHERE id = $1",
                 invoice_id,
             )
@@ -333,9 +344,21 @@ async def _finalize_invoice_payment(conn, order: dict) -> Optional[dict]:
 
 @router.get("/invoices/{invoice_id}/status")
 async def get_invoice_payment_status(invoice_id: int, current_user: dict = Depends(get_current_user)):
-    """Poll PhonePe for the latest status of the most recent order and finalize if paid."""
+    """Return the current invoice payment state, including wallet-paid invoices."""
     pool = await get_pool()
     async with pool.acquire() as conn:
+        invoice_row = await conn.fetchrow(
+            "SELECT * FROM invoices WHERE id = $1 AND user_id = $2",
+            invoice_id,
+            current_user["id"],
+        )
+        if not invoice_row:
+            raise HTTPException(status_code=404, detail="Invoice not found")
+
+        invoice = dict(invoice_row)
+        if invoice["status"] == "paid":
+            return {"status": "paid", "invoice_id": invoice_id}
+
         order_row = await conn.fetchrow(
             """
             SELECT * FROM payment_orders
@@ -346,7 +369,7 @@ async def get_invoice_payment_status(invoice_id: int, current_user: dict = Depen
             current_user["id"],
         )
         if not order_row:
-            raise HTTPException(status_code=404, detail="Order not found")
+            return {"status": invoice["status"], "invoice_id": invoice_id}
 
         order = dict(order_row)
         if order["status"] != "completed":
@@ -361,6 +384,13 @@ async def get_invoice_payment_status(invoice_id: int, current_user: dict = Depen
                     order["id"],
                 )
                 order["status"] = "failed"
+
+        if order["status"] == "completed":
+            await conn.execute(
+                "UPDATE invoices SET status = 'paid', paid_at = NOW(), updated_at = NOW() WHERE id = $1 AND status <> 'paid'",
+                invoice_id,
+            )
+            return {"status": "paid", "invoice_id": invoice_id}
 
         return {"status": order["status"], "invoice_id": invoice_id}
 
