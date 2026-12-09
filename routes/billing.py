@@ -33,6 +33,130 @@ async def _get_or_create_wallet(conn, user_id: int) -> dict:
     return await ensure_wallet(conn, user_id)
 
 
+async def _finalize_wallet_invoice_payment(conn, user_id: int, invoice_id: int, amount: float, *, gateway: str = "wallet", gateway_order_id: Optional[str] = None) -> dict:
+    """Deduct from wallet and mark an invoice as paid. Reusable for wallet checkout + fallback flows."""
+    amount_decimal = Decimal(str(amount))
+    await _get_or_create_wallet(conn, user_id)
+    wallet = dict(await conn.fetchrow("SELECT * FROM wallets WHERE user_id = $1 FOR UPDATE", user_id))
+    if float(wallet["balance"]) < float(amount_decimal):
+        raise HTTPException(status_code=400, detail="Insufficient wallet balance")
+
+    new_balance = wallet["balance"] - amount_decimal
+    if gateway_order_id is None:
+        gateway_order_id = f"TXN_{int(datetime.utcnow().timestamp())}_{secrets.token_hex(4)}"
+
+    payment_row = await conn.fetchrow(
+        """
+        INSERT INTO payments (invoice_id, user_id, amount, payment_method, transaction_id, status, payment_date, updated_at)
+        VALUES ($1, $2, $3, 'wallet', $4, 'completed', NOW(), NOW())
+        RETURNING *
+        """,
+        invoice_id,
+        user_id,
+        amount_decimal,
+        gateway_order_id,
+    )
+    order_row = await conn.fetchrow(
+        """
+        INSERT INTO payment_orders (user_id, invoice_id, purpose, amount, currency, gateway, gateway_order_id, status)
+        VALUES ($1, $2, 'invoice_payment', $3, 'INR', $4, $5, 'completed')
+        ON CONFLICT (gateway_order_id) DO UPDATE SET status = 'completed', updated_at = NOW()
+        RETURNING *
+        """,
+        user_id,
+        invoice_id,
+        amount_decimal,
+        gateway,
+        gateway_order_id,
+    )
+    await conn.execute(
+        "UPDATE wallets SET balance = $1, updated_at = NOW() WHERE id = $2",
+        new_balance,
+        wallet["id"],
+    )
+    await conn.execute(
+        """
+        INSERT INTO wallet_transactions
+            (wallet_id, user_id, type, amount, balance_after, reference_type, reference_id, status, description)
+        VALUES ($1, $2, 'debit', $3, $4, 'invoice_payment', $5, 'completed', 'Invoice payment from wallet')
+        """,
+        wallet["id"],
+        user_id,
+        amount_decimal,
+        new_balance,
+        invoice_id,
+    )
+    await conn.execute(
+        "UPDATE invoices SET status = 'paid', paid_at = NOW(), updated_at = NOW() WHERE id = $1",
+        invoice_id,
+    )
+    return {"payment": dict(payment_row), "order": dict(order_row), "wallet_balance": new_balance}
+
+
+async def _reconcile_invoice_paid_from_wallet(conn, invoice_id: int, user_id: int) -> bool:
+    """Use already-deducted wallet transactions as the source of truth when a manual/direct wallet payment succeeded."""
+    invoice_row = await conn.fetchrow("SELECT * FROM invoices WHERE id = $1 AND user_id = $2", invoice_id, user_id)
+    if not invoice_row:
+        return False
+    if dict(invoice_row)["status"] == "paid":
+        return True
+
+    wallet_txn = await conn.fetchrow(
+        """
+        SELECT * FROM wallet_transactions
+        WHERE user_id = $1 AND reference_type = 'invoice_payment' AND reference_id = $2
+          AND type = 'debit' AND status = 'completed'
+        ORDER BY created_at DESC, id DESC LIMIT 1
+        """,
+        user_id,
+        invoice_id,
+    )
+    if not wallet_txn:
+        return False
+
+    payment_order = await conn.fetchrow(
+        "SELECT * FROM payment_orders WHERE user_id = $1 AND invoice_id = $2 AND purpose = 'invoice_payment' LIMIT 1",
+        user_id,
+        invoice_id,
+    )
+    transaction_id = f"WLT_{invoice_id}_{wallet_txn['id']}"
+    if not payment_order:
+        await conn.execute(
+            """
+            INSERT INTO payment_orders (user_id, invoice_id, purpose, amount, currency, gateway, gateway_order_id, status)
+            VALUES ($1, $2, 'invoice_payment', $3, 'INR', 'wallet', $4, 'completed')
+            ON CONFLICT (gateway_order_id) DO NOTHING
+            """,
+            user_id,
+            invoice_id,
+            wallet_txn["amount"],
+            transaction_id,
+        )
+
+    payment_row = await conn.fetchrow(
+        "SELECT * FROM payments WHERE invoice_id = $1 AND user_id = $2 AND payment_method = 'wallet' AND status = 'completed' LIMIT 1",
+        invoice_id,
+        user_id,
+    )
+    if not payment_row:
+        await conn.execute(
+            """
+            INSERT INTO payments (invoice_id, user_id, amount, payment_method, transaction_id, status, payment_date, updated_at)
+            VALUES ($1, $2, $3, 'wallet', $4, 'completed', NOW(), NOW())
+            """,
+            invoice_id,
+            user_id,
+            wallet_txn["amount"],
+            transaction_id,
+        )
+
+    await conn.execute(
+        "UPDATE invoices SET status = 'paid', paid_at = NOW(), updated_at = NOW() WHERE id = $1 AND status <> 'paid'",
+        invoice_id,
+    )
+    return True
+
+
 def _looks_like_placeholder(value: str) -> bool:
     if not value:
         return True
@@ -186,59 +310,15 @@ async def pay_invoice(invoice_id: int, request: PaymentRequest, current_user: di
         amount = float(invoice["total_amount"])
 
         async with conn.transaction():
-            await _get_or_create_wallet(conn, current_user["id"])
-            wallet = dict(await conn.fetchrow("SELECT * FROM wallets WHERE user_id = $1 FOR UPDATE", current_user["id"]))
-            if float(wallet["balance"]) < amount:
-                raise HTTPException(status_code=400, detail="Insufficient wallet balance")
-
-            new_balance = wallet["balance"] - Decimal(str(amount))
-            transaction_id = f"TXN_{int(datetime.utcnow().timestamp())}_{secrets.token_hex(4)}"
-
-            await conn.execute(
-                "UPDATE wallets SET balance = $1, updated_at = NOW() WHERE id = $2",
-                new_balance,
-                wallet["id"],
-            )
-            await conn.execute(
-                """
-                INSERT INTO wallet_transactions
-                    (wallet_id, user_id, type, amount, balance_after, reference_type, reference_id, status, description)
-                VALUES ($1, $2, 'debit', $3, $4, 'invoice_payment', $5, 'completed', 'Invoice payment from wallet')
-                """,
-                wallet["id"],
-                current_user["id"],
-                amount,
-                new_balance,
-                invoice_id,
-            )
-            payment_row = await conn.fetchrow(
-                """
-                INSERT INTO payments (invoice_id, user_id, amount, payment_method, transaction_id, status, payment_date, updated_at)
-                VALUES ($1, $2, $3, 'wallet', $4, 'completed', NOW(), NOW())
-                RETURNING *
-                """,
-                invoice_id,
-                current_user["id"],
-                amount,
-                transaction_id,
-            )
-            await conn.execute(
-                """
-                INSERT INTO payment_orders (user_id, invoice_id, purpose, amount, currency, gateway, gateway_order_id, status)
-                VALUES ($1, $2, 'invoice_payment', $3, 'INR', 'wallet', $4, 'completed')
-                ON CONFLICT (gateway_order_id) DO NOTHING
-                """,
+            result = await _finalize_wallet_invoice_payment(
+                conn,
                 current_user["id"],
                 invoice_id,
                 amount,
-                transaction_id,
-            )
-            await conn.execute(
-                "UPDATE invoices SET status = 'paid', paid_at = NOW(), updated_at = NOW() WHERE id = $1",
-                invoice_id,
+                gateway="wallet",
             )
 
-        return {"payment": dict(payment_row), "wallet_balance": new_balance, "message": "Payment successful"}
+        return {"payment": result["payment"], "wallet_balance": result["wallet_balance"], "message": "Payment successful"}
 
 
 @router.post("/invoices/{invoice_id}/order")
@@ -357,6 +437,9 @@ async def get_invoice_payment_status(invoice_id: int, current_user: dict = Depen
 
         invoice = dict(invoice_row)
         if invoice["status"] == "paid":
+            return {"status": "paid", "invoice_id": invoice_id}
+
+        if await _reconcile_invoice_paid_from_wallet(conn, invoice_id, current_user["id"]):
             return {"status": "paid", "invoice_id": invoice_id}
 
         order_row = await conn.fetchrow(
